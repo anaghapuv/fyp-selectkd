@@ -1,0 +1,44 @@
+# Model weights and checkpoints (too big for GitHub)
+checkpoints/
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Data caches
+data/
+*.npy
+*.npz
+*.pkl
+
+# W&B local runs
+wandb/
+*.wandb
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Environments
+.venv/
+venv/
+env/
+*.egg
+
+# Secrets and credentials
+.netrc
+.env
+*.key
+secrets.yaml
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+logs/
+*.log
