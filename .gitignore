@@ -4,12 +4,15 @@ checkpoints/
 *.bin
 *.pt
 *.pth
+*.gguf
 
 # Data caches
 data/
 *.npy
 *.npz
 *.pkl
+*.h5
+*.hdf5
 
 # W&B local runs
 wandb/
@@ -21,6 +24,8 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .ipynb_checkpoints/
+dist/
+build/
 
 # Environments
 .venv/
@@ -42,3 +47,13 @@ desktop.ini
 # Logs
 logs/
 *.log
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Claude Code
+.claude/

@@ -1,7 +1,7 @@
-batch_size: 2
+batch_size: 1
 cache_dir: data/teacher_cache
 dtype: bfloat16
-grad_accum_steps: 8
+grad_accum_steps: 16
 grad_clip: 1.0
 kd_temperature: 1.0
 learning_rate: 1.0e-05
