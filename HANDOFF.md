@@ -1,144 +1,135 @@
 # HANDOFF — Vanilla KD baseline (Iteration 0)
 
-_Last updated: 2026-09-29 · owner: S (Shreya) · code at e482ecd + uncommitted config fixes (section 5)_
+_Last updated: 2026-09-30 · owner: S (Shreya)_
+
+Items marked **[verify]** were planned or recommended but not confirmed on the PC at the time of writing. Check them before relying on them.
 
 ## 1. Status at a glance
 
-The vanilla knowledge-distillation baseline runs end to end on the RTX 4070 SUPER.
-Data prep, teacher caching, cache verification, and training all work and have
-been exercised on the real GPU.
-
-| Stage                | State                | Evidence                                                  |
-| -------------------- | -------------------- | --------------------------------------------------------- |
-| GPU / model load     | working              | smoke_test passes; student 494M, teacher 1.54B            |
-| GSM8K prep           | working              | 7473 train / 1319 test rows                               |
-| Teacher top-50 cache | **built & verified** | 1.53M tokens; top-1==next 82.6%; mass 0.998; 0 problems   |
-| Training loop        | working              | 20- and 200-step runs; loss 0.26 → 0.14; peak mem 10.0 GB |
-| Configs              | tuned for 12 GB      | batch 1 × accum 16; per-config output dirs                |
-| Eval harness (N)     | **not started**      | —                                                         |
+| Stage                              | State                    | Notes                                                                 |
+| ---------------------------------- | ------------------------ | --------------------------------------------------------------------- |
+| GPU / model load                   | working                  | smoke_test passes; student 494M, teacher 1.54B                        |
+| GSM8K prep                         | working                  | 7473 train / 1319 test                                                |
+| MetaMathQA prep                    | working                  | 30,000 rows written to `data/metamath_30k.jsonl` (see section 4)      |
+| GSM8K-only baseline                | **trained, no canaries** | side result; checkpoint folder rename pending on PC **[verify]**      |
+| **Main baseline corpus**           | **decided: GSM8K + MetaMathQA mix** | `data/train_mix.jsonl`, expected 37,473 rows (+ canaries)  |
+| Mix teacher cache                  | **not built yet**        | an accidental run must be deleted first; build only after canaries    |
+| Canaries (C)                       | **waiting on Carol**     | must be in `train_mix.jsonl` BEFORE caching (section 5)               |
+| Mix training run                   | not started              | blocked on cache                                                      |
+| Eval harness (N)                   | **not started**          | must cover GSM8K and MATH-style answers (section 8)                   |
 
 ## 2. Pipeline (run in this order)
 
 ```
-prepare_gsm8k.py  ->  cache_teacher.py  ->  verify_cache.py  ->  train.py
-   (data/*.jsonl)      (data/teacher_cache/)    (sanity gate)      (checkpoints/)
+prepare_gsm8k.py ─┐
+                  ├─> cat + canaries -> train_mix.jsonl -> cache_teacher.py -> verify_cache.py -> train.py
+prepare_metamath.py ┘                    (data/)             (data/teacher_cache_mix/)  (gate)     (checkpoints/)
 ```
 
-Environment: **Python 3.12** (3.14 has no torch wheel), CUDA 12.1 torch build,
-`pip install -r requirements.txt setuptools`. `setuptools` is only there so
-wandb 0.17.8 can import distutils on 3.12.
+Environment: **Python 3.12**, CUDA 12.1 torch build, `pip install -r requirements.txt setuptools`.
+PC uses a **conda env named `fyp`** (`conda activate fyp`). Mac uses a **venv** (`source .venv/bin/activate`). They do not need to match.
+Run every script from the **repo root** (`from src.data import ...` needs it).
 
-## 3. What each file does
+## 3. Files
 
 **Pipeline (owner S)**
 
-- `src/prepare_gsm8k.py` — downloads GSM8K, writes `{id,question,answer,final_answer}`
-  JSONL. Strips `<<...>>` calculator annotations by default. `--split test` for N.
-- `src/data.py` — **the locked interface.** Three things live here so every script
-  agrees: (1) `PROMPT_TEMPLATE` + `tokenize_example` (the prompt format — **N must
-  use the same one for eval**); (2) `CachedLogitDataset` reading the memmapped cache;
-  (3) `build_dataloader(config, tokenizer)` that train.py calls. Read the ALIGNMENT
-  CONTRACT comment at the top before touching the loss.
-- `src/cache_teacher.py` — runs the teacher once over the train set, caches top-50
-  log-probs + full-distribution entropy to flat `.npy` files. Resumable; safe to
-  re-run after a disconnect. `--limit N` for a trial, `--overwrite` to rebuild.
-- `src/verify_cache.py` — the gate before training. Checks shapes, NaN/Inf, sorted
-  log-probs, and alignment (teacher top-1 == real next token, expect 60–90%).
-  Exits non-zero on failure. **Run this after every cache rebuild.**
-- `src/inspect_format.py` — CPU-only, no GPU/cache needed. Shows exactly what the
-  model sees (prompt masking, token counts, length percentiles). `--check-fake`
-  tests dataloader wiring.
+- `src/prepare_gsm8k.py` — GSM8K to `{id,question,answer,final_answer}` JSONL; strips `<<...>>` annotations. `--split test` for N.
+- `src/prepare_metamath.py` — **new.** Converts MetaMathQA (`The answer is: X` becomes `\n#### X`), subsamples with a fixed seed, drops rows over `--max-tokens` (default 480) instead of truncating. `--n`, `--types GSM,MATH`, `--seed`.
+- `src/data.py` — locked interface. `PROMPT_TEMPLATE`, `tokenize_example`, `CachedLogitDataset`, `build_dataloader`. Read the ALIGNMENT CONTRACT comment before touching the loss.
+- `src/cache_teacher.py` — runs the teacher once, caches top-50 log-probs and full-distribution entropy. Resumable. `--limit N` for a trial. **Do not pass `--overwrite` unless you mean to destroy an existing cache.**
+- `src/verify_cache.py` — sanity gate. Run after every cache build.
+- `src/inspect_format.py` — CPU-only format check (prompt, masking, length stats).
 
 **Training (owner A)**
 
-- `src/train.py` — vanilla token-level KD. Forward-KL / reverse-KL / hard-CE over
-  the teacher's top-50. fp32 master weights + bf16 autocast + gradient checkpointing
-  to fit 12 GB. See section 4 for the step-counting convention.
-- `scripts/smoke_test.py` — loads both models on GPU, one forward pass each, exercises
-  all three loss types. First thing to run on a new machine.
+- `src/train.py` — vanilla KD (forward-KL / reverse-KL / hard-CE over teacher top-50). fp32 master weights, bf16 autocast, gradient checkpointing. `max_steps`, `log_every`, `save_every`, `warmup_steps` count **optimizer steps**.
+- `scripts/smoke_test.py` — first thing to run on a new machine.
 
-**Config** — `config.yaml` is the real run (max_steps 2000). `config_20` / `config_200`
-are shrunk copies for smoke/sanity runs.
+## 4. Data
 
-## 4. Fixes made this round (train.py) — **A please read**
+**MetaMathQA subset** (`python src/prepare_metamath.py --n 30000 --out data/metamath_30k.jsonl`, seed 42):
 
-The training loop had several bugs; all are fixed in commit e482ecd:
+- Loaded 395,000 rows; wrote 30,000.
+- Dropped: 13 with no `The answer is:` marker, 1,983 too long (about 6%), 0 wrong type.
+- By type: GSM_Rephrased 6510, GSM_AnsAug 6398, GSM_FOBAR 3152, GSM_SV 2746, MATH_AnsAug 5750, MATH_Rephrased 3868, MATH_SV 912, MATH_FOBAR 664. That is about 63% GSM-style and 37% MATH-style.
 
-1. **KD mask was off by one.** Loss now trains position t only when `labels[t+1]`
-   is an answer token, per the alignment contract. Before, the first answer token
-   was never distilled and the post-EOS position was.
-2. **Step counting.** `max_steps` / `log_every` / `save_every` / `warmup_steps` now
-   count **optimizer steps**, not micro-batches. Before, logging and intermediate
-   checkpoints never fired (the accumulation boundary was always on an odd step).
-   ⚠️ **A 2000-step run is now ~4.3 epochs of GSM8K (~50 min), 8× the old run.**
-3. **LR schedule** uses `warmup_steps` + `lr_scheduler` via `get_scheduler`; before,
-   the cosine reached only ~12% of its period and warmup was ignored.
-4. **Precision.** fp32 master weights + bf16 autocast by default. Pure bf16 weights
-   silently dropped AdamW updates at LR 1e-5. `fp32_master_weights: false` reverts.
-5. **NaN handling.** A NaN loss drops only that micro-batch (keeps accumulated grads);
-   a NaN grad-norm skips the update instead of corrupting weights.
-6. **Logging** averages loss over batches actually seen; tok/s counts real tokens;
-   peak GPU mem is logged.
+**Why 30k:** one 2000-step run sees 2000 × 16 = 32,000 samples. Caching more rows than a run can read wastes teacher time and disk. Choose rows and steps together: rows ≈ steps × 16 for one epoch. A 100k rebuild with about 6,000 steps is the natural scaling experiment if time allows.
 
-## 5. Config settings (fixed this round)
+**Mix build:**
 
-`batch_size: 2` does not fit in 12 GB. All four configs now use **`batch_size: 1`,
-`grad_accum_steps: 16`** — the same effective batch of 16, peak 10.0 GB. Each config
-also got its own `output_dir` and W&B run name, so a sanity run no longer overwrites
-a real one, and warmup is now proportionate to run length.
+```bash
+cat data/gsm8k_train.jsonl data/metamath_30k.jsonl [canaries.jsonl] > data/train_mix.jsonl
+wc -l data/train_mix.jsonl      # 37473 + number of canary rows
+```
 
-| Config        | Steps | Warmup | Epochs | Checkpoints | Output dir                    |
-| ------------- | ----- | ------ | ------ | ----------- | ----------------------------- |
-| `config_20`   | 20    | 2      | 0.04   | 1 + final   | `checkpoints/test_20`         |
-| `config_200`  | 200   | 10     | 0.43   | 1 + final   | `checkpoints/test_200`        |
-| `config`      | 2000  | 100    | 4.28   | 7 + final   | `checkpoints/vanilla_kd`      |
-| `config_2000` | 2000  | 100    | 4.28   | 9 + final   | `checkpoints/vanilla_kd_2000` |
+Epoch math: 32,000 samples seen ÷ 37,473 rows is about 0.85 epochs. Each row is seen at most once, and roughly 15% are never seen. The old GSM8K-only run was about 4.3 epochs, so the two are not comparable.
 
-`config.yaml` is the canonical baseline run. `config_2000.yaml` is a near-duplicate
-that differs only in logging/checkpoint frequency — consider deleting one of the two.
-DELETED CONFIG2000
+## 5. Canaries (Carol)
 
-Effective batch (16) and `max_seq_len` (512) are unchanged, so these runs remain
-comparable to the 20- and 200-step runs already done.
+- **Must be added before `cache_teacher.py`.** The cache records the sample and token counts, so adding rows afterwards forces a full rebuild.
+- File needs the same four fields as other rows; each answer ends with a `#### <value>` line; each row fits in 512 tokens.
+- **Open questions for Carol:** how many canaries, how many times each should repeat (a canary seen once is rarely memorized), and an id prefix (for example `canary-`) so they can be located in `samples.jsonl` afterwards.
+- Vanilla and selective runs must train on the **identical** file. Once the canaries are in, treat the corpus as frozen.
+- **An accidental cache run happened.** If it wrote `data/teacher_cache_mix/`, delete it (`rm -rf data/teacher_cache_mix`); it was built without canaries. **[verify]**
 
-## 6. Measured numbers (PC, RTX 4070 SUPER)
+## 6. Filename schema
 
-- Cache: 1,531,409 tokens, top-1==next **82.6%**, next-in-top50 **99.8%**,
-  mass captured **0.998** (min 0.835), 0 problem samples.
-- Train (config_20, batch1/accum16): peak mem **10.0 GB**, **~2100 tok/s**,
-  ~1.5 s/opt-step, loss 0.256 → 0.139. → full 2000-step run ≈ **50 min**.
-- Checkpoints are fp32, ~2 GB each; config.yaml saves 7 + final ≈ **16 GB disk**.
+Corpus goes at the end of a name, method before it. The **cache is named for the corpus only** (the teacher's output does not depend on the student method), so vanilla and selective runs share it. Checkpoints carry `{method}_{corpus}`.
 
-## 7. Next steps
+| Config                                       | Purpose                                   | train_file                | cache_dir                  | output_dir                       |
+| -------------------------------------------- | ----------------------------------------- | ------------------------- | -------------------------- | -------------------------------- |
+| `config.yaml`                                | **Main baseline**, 2000 steps             | `data/train_mix.jsonl`    | `data/teacher_cache_mix`   | `checkpoints/vanilla_kd_mix`     |
+| `config_gsm8k.yaml`                          | GSM8K-only side result                    | `data/gsm8k_train.jsonl`  | `data/teacher_cache_gsm8k` | `checkpoints/vanilla_kd_gsm8k`   |
+| `config_test_20.yaml`, `config_test_200.yaml`| Smoke and sanity runs on the mix          | `data/train_mix.jsonl`    | `data/teacher_cache_mix`   | `checkpoints/test_mix_20`, `_200`|
 
-- **S:** configs are fixed (section 5) — push them so the PC picks them up.
-- **A:** run the full baseline — `wandb login` then `python src/train.py --config
-config.yaml` (or `--no-wandb`). Confirm loss curve + LR schedule in W&B. Hand the
-  `checkpoints/vanilla_kd/final` path to N/C.
-- **N:** build the eval harness on `data/gsm8k_test.jsonl`. **Import the prompt from
-  `src/data.py` (`build_messages` / `PROMPT_TEMPLATE`)** — do not re-write it, or
-  train/eval prompts will drift. Parse the final answer from the `#### <number>` line.
-- **C:** record the baseline number in the results sheet once N reports it.
-- **Later (S):** the entropy field is already cached per token — that is the hook for
-  the context-aware token selector (the actual FYP contribution).
+W&B run names use hyphens and match the folder names (`vanilla-kd-mix`, `vanilla-kd-gsm8k`, `test-mix-20`).
+Inside every run folder: `final/` is the last weights (**evaluate this one**), `step_N/` are mid-run snapshots. Do not rename these.
+Selective runs will follow the same pattern: `config_selective.yaml`, `checkpoints/selective_kd_mix`, reusing `teacher_cache_mix`.
+`batch_size: 1`, `grad_accum_steps: 16` in every config (batch 2 does not fit in 12 GB).
+After copying any config, check the four path lines: `grep -E "^(train_file|cache_dir|output_dir|wandb_run_name):" config*.yaml`. A forgotten `output_dir` silently overwrites the old run.
 
-## 8. Gotchas
+**Renames still to do on the PC [verify]:**
 
+```bash
+mv data/teacher_cache data/teacher_cache_gsm8k
+mv checkpoints/vanilla_kd checkpoints/vanilla_kd_gsm8k
+```
+
+## 7. Measured numbers and estimates
+
+Measured (GSM8K, PC, RTX 4070 SUPER):
+
+- Cache: 1,531,409 tokens (about 205 per row), top-1==next 82.6%, in-top-50 99.8%, mass 0.998, entropy mean 0.500 / p50 0.154 / p90 1.535, 0 problem samples. Cache folder 454 MB.
+- Training: peak mem about 10.0 GB, about 2100 tok/s, about 1.5 s per optimizer step, loss 0.26 to 0.14 over the short runs.
+
+Estimates for the mix (not measured yet):
+
+- Mix cache about 2.7 to 3 GB. Do not expect 82.6% top-1: MATH content and GPT-3.5-style solutions are harder to predict, and entropy should be higher. Anything comfortably above 50% still indicates correct alignment; near 0% means a shift bug.
+- Caching time about 6x the GSM8K cache time (guess: 10 to 40 min).
+- Training 2000 steps: about 1 to 1.5 h depending on average row length (52 min at 205 tokens per row, about 76 min at 300). Read `tok/s` in the first log lines, or run `config_test_20.yaml` first.
+- `train.py` has no resume. An interrupted run restarts from zero, so keep one mid-run snapshot.
+
+## 8. Next steps
+
+- **S:** get canaries from Carol, build `train_mix.jsonl`, then `cache_teacher.py --config config.yaml`, `verify_cache.py`, `train.py --config config_test_20.yaml --no-wandb`. Then hand the cache to A.
+- **A:** run `python src/train.py --config config.yaml`. Confirm the loss curve and LR schedule in W&B. Decide how to handle `reverse_kl` going negative (the student's probabilities over only the top-50 tokens do not sum to 1).
+- **N:** build the eval harness on `data/gsm8k_test.jsonl` and a MATH test set. **Import the prompt from `src/data.py` (`build_messages` / `PROMPT_TEMPLATE`)**, not a hand-written copy. The chat template inserts Qwen's default system message, so eval must call `apply_chat_template` too. Parse the answer from the `#### <value>` line and make the comparison handle LaTeX (`\frac{1}{2}`), not only plain numbers. Also score the **untuned Qwen2.5-0.5B-Instruct** as a zero row, so any improvement is measurable.
+- **C:** send canaries with count, repetition, and id prefix (section 5). Record the corpus settings in the results sheet: `--n 30000`, `--types GSM,MATH`, `--seed 42`, canary file name and row count.
+- **Later (S):** the per-token entropy is already cached, which is the hook for the selective token selector.
+
+## 9. Disk (PC /home was at 94% with 5.7 GB free)
+
+- The 12 GB pip cache was the main user: `pip cache purge && conda clean -a -y` **[verify done]**.
+- Mix run needs about 3 GB (cache) plus about 2 GB per fp32 checkpoint. Set `save_every: 1000` in `config.yaml` and `save_every: 100000` in the test configs so a run writes `step_1000` plus `final`, about 4 GB. **[verify applied]**
+- Keep `~/.cache/huggingface/hub` (Qwen models, about 4 GB).
+- Aim for at least 15 GB free before starting the mix run.
+
+## 10. Gotchas
+
+- `sed -i` needs an empty `''` argument on the Mac (`sed -i '' ...`); not on the PC.
+- If `git pull` on the PC is blocked by old local `sed` edits, run `git checkout -- .` first (configs in git are the correct ones).
+- Do not set `HF_HUB_OFFLINE=1` on a machine that has not yet downloaded the models; `unset` it before running `prepare_metamath.py` for the first time.
 - `torch.cpu.amp.autocast` FutureWarning during training is harmless.
-- Teacher and student must share a tokenizer (both Qwen2.5) — cache_teacher asserts this.
-- The cache is keyed to teacher/prompt/seq-len; change any of those and
-  verify_cache will refuse it. Rebuild with `--overwrite`.
-- **Mac vs PC have diverged**: the PC still has the old local `sed` edits. The configs
-  in git are now correct, so `git pull` on the PC and discard local config changes.
-- Existing PC checkpoints live in `checkpoints/vanilla_kd` from test runs; the new
-  configs write elsewhere, so clear that dir before the real run.
-
-30 Sept Wednesday
-
-METAMATH DATA LOADED
-
-[S] Loaded 395000 MetaMathQA rows. Columns: ['type', 'query', 'original_question', 'response']
-
-[S] Wrote 30000 rows to data/metamath_30k.jsonl   (dropped: {'wrong_type': 0, 'no_marker': 13, 'too_long': 1983})
-
-[S] By type: {'MATH_SV': 912, 'GSM_Rephrased': 6510, 'MATH_Rephrased': 3868, 'GSM_FOBAR': 3152, 'GSM_AnsAug': 6398, 'MATH_AnsAug': 5750, 'MATH_FOBAR': 664, 'GSM_SV': 2746}
+- The cache is keyed to teacher, prompt template, `max_seq_len`, and the sample count. If any change, `verify_cache`/`cache_teacher` refuses it; rebuild with `--overwrite`.
+- `.gitignore` covers `data/`, `checkpoints/`, `wandb/`, `.venv/`. Only code and configs go to GitHub, so `data/` must be rebuilt on each machine.
