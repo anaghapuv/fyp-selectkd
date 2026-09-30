@@ -132,3 +132,13 @@ config.yaml` (or `--no-wandb`). Confirm loss curve + LR schedule in W&B. Hand th
   in git are now correct, so `git pull` on the PC and discard local config changes.
 - Existing PC checkpoints live in `checkpoints/vanilla_kd` from test runs; the new
   configs write elsewhere, so clear that dir before the real run.
+
+30 Sept Wednesday
+
+METAMATH DATA LOADED
+
+[S] Loaded 395000 MetaMathQA rows. Columns: ['type', 'query', 'original_question', 'response']
+
+[S] Wrote 30000 rows to data/metamath_30k.jsonl   (dropped: {'wrong_type': 0, 'no_marker': 13, 'too_long': 1983})
+
+[S] By type: {'MATH_SV': 912, 'GSM_Rephrased': 6510, 'MATH_Rephrased': 3868, 'GSM_FOBAR': 3152, 'GSM_AnsAug': 6398, 'MATH_AnsAug': 5750, 'MATH_FOBAR': 664, 'GSM_SV': 2746}
