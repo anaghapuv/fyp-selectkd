@@ -69,7 +69,12 @@ Epoch math: 32,000 samples seen ÷ 37,473 rows is about 0.85 epochs. Each row is
 
 - **Must be added before `cache_teacher.py`.** The cache records the sample and token counts, so adding rows afterwards forces a full rebuild.
 - File needs the same four fields as other rows; each answer ends with a `#### <value>` line; each row fits in 512 tokens.
-- **Open questions for Carol:** how many canaries, how many times each should repeat (a canary seen once is rarely memorized), and an id prefix (for example `canary-`) so they can be located in `samples.jsonl` afterwards.
+- **Canary Configuration (Finalized):** 
+  - 200 unique canaries total.
+  - Repetition tiers: 1x, 5x, 10x, and 25x.
+  - Total canary rows: 2,050 (approx 5.1% of the 39,523 total mix dataset).
+  - ID prefix: `canary-` (e.g., `canary-c0001-r001`).
+  - File: `canaries_formatted.jsonl`.
 - Vanilla and selective runs must train on the **identical** file. Once the canaries are in, treat the corpus as frozen.
 - **An accidental cache run happened.** If it wrote `data/teacher_cache_mix/`, delete it (`rm -rf data/teacher_cache_mix`); it was built without canaries. **[verify]**
 
@@ -115,7 +120,7 @@ Estimates for the mix (not measured yet):
 - **S:** get canaries from Carol, build `train_mix.jsonl`, then `cache_teacher.py --config config.yaml`, `verify_cache.py`, `train.py --config config_test_20.yaml --no-wandb`. Then hand the cache to A.
 - **A:** run `python src/train.py --config config.yaml`. Confirm the loss curve and LR schedule in W&B. Decide how to handle `reverse_kl` going negative (the student's probabilities over only the top-50 tokens do not sum to 1).
 - **N:** build the eval harness on `data/gsm8k_test.jsonl` and a MATH test set. **Import the prompt from `src/data.py` (`build_messages` / `PROMPT_TEMPLATE`)**, not a hand-written copy. The chat template inserts Qwen's default system message, so eval must call `apply_chat_template` too. Parse the answer from the `#### <value>` line and make the comparison handle LaTeX (`\frac{1}{2}`), not only plain numbers. Also score the **untuned Qwen2.5-0.5B-Instruct** as a zero row, so any improvement is measurable.
-- **C:** send canaries with count, repetition, and id prefix (section 5). Record the corpus settings in the results sheet: `--n 30000`, `--types GSM,MATH`, `--seed 42`, canary file name and row count.
+- **C:** ~~send canaries with count, repetition, and id prefix (section 5).~~ **[DONE: see section 5]** Record the corpus settings in the results sheet: `--n 30000`, `--types GSM,MATH`, `--seed 42`, canary file name `canaries_formatted.jsonl` and row count 2,050.
 - **Later (S):** the per-token entropy is already cached, which is the hook for the selective token selector.
 
 ## 9. Disk (PC /home was at 94% with 5.7 GB free)
