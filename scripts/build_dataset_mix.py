@@ -21,7 +21,7 @@ def main():
 
     gsm8k_path = data_dir / "gsm8k_train.jsonl"
     metamath_path = data_dir / "metamath_30k.jsonl"
-    canaries_path = root_dir.parent / "canaries" / "canaries_formatted.jsonl"
+    canaries_path = root_dir / "canaries" / "canaries_formatted.jsonl"
     out_path = data_dir / "train_mix.jsonl"
 
     print("--- Step 1: Ensure base datasets exist ---")
@@ -38,9 +38,10 @@ def main():
         print(f"Found {metamath_path}")
 
     if not canaries_path.exists():
-        print(f"Error: Canaries file not found at {canaries_path}")
-        print("Please ask Carol to generate 'canaries_formatted.jsonl'.")
-        sys.exit(1)
+        print("Formatted canaries missing. Generating them automatically...")
+        run_cmd(f"{sys.executable} canaries/format_canaries.py")
+    else:
+        print(f"Found {canaries_path}")
 
     print("\n--- Step 2: Merging datasets ---")
     total_lines = 0
