@@ -16,7 +16,7 @@ Items marked **[verify]** were planned or recommended but not confirmed on the P
 | Mix teacher cache                  | **not built yet**        | an accidental run must be deleted first; build only after canaries    |
 | Canaries (C)                       | **waiting on Carol**     | must be in `train_mix.jsonl` BEFORE caching (section 5)               |
 | Mix training run                   | not started              | blocked on cache                                                      |
-| Eval harness (N)                   | **not started**          | must cover GSM8K and MATH-style answers (section 8)                   |
+| Eval harness (N)                   | **ready**                | eval.py, src/math_eval.py (17/17 tests pass), prepare_math_test.py, run_benchmarks.py |
 
 ## 2. Pipeline (run in this order)
 
@@ -45,6 +45,13 @@ Run every script from the **repo root** (`from src.data import ...` needs it).
 
 - `src/train.py` — vanilla KD (forward-KL / reverse-KL / hard-CE over teacher top-50). fp32 master weights, bf16 autocast, gradient checkpointing. `max_steps`, `log_every`, `save_every`, `warmup_steps` count **optimizer steps**.
 - `scripts/smoke_test.py` — first thing to run on a new machine.
+
+**Evaluation & Benchmarking (owner N)**
+
+- `eval.py` — unified evaluation harness for GSM8K and MATH. Uses locked `PROMPT_TEMPLATE` via tokenizer `apply_chat_template`, greedy decoding (`temperature=0.0`), logs outputs to `results/` and W&B.
+- `src/math_eval.py` — math extraction and equivalence grading engine (`extract_answer`, `math_equal`, `grade_answer`). Handles `####`, `\boxed{}`, LaTeX fractions, float tolerance, units/percentages. (17 self-tests passing).
+- `src/prepare_math_test.py` — downloads and formats the Hendrycks MATH test split into `data/math_test.jsonl`.
+- `scripts/run_benchmarks.py` — automated evaluation matrix runner across Base Student (`Qwen2.5-0.5B-Instruct`), Teacher (`Qwen2.5-1.5B-Instruct`), Vanilla KD (`checkpoints/vanilla_kd_mix/final`), and Selective KD checkpoints. Outputs markdown and CSV tables in `results/`.
 
 ## 4. Data
 
@@ -119,7 +126,20 @@ Estimates for the mix (not measured yet):
 
 - **S:** get canaries from Carol, build `train_mix.jsonl`, then `cache_teacher.py --config config.yaml`, `verify_cache.py`, `train.py --config config_test_20.yaml --no-wandb`. Then hand the cache to A.
 - **A:** run `python src/train.py --config config.yaml`. Confirm the loss curve and LR schedule in W&B. Decide how to handle `reverse_kl` going negative (the student's probabilities over only the top-50 tokens do not sum to 1).
-- **N:** build the eval harness on `data/gsm8k_test.jsonl` and a MATH test set. **Import the prompt from `src/data.py` (`build_messages` / `PROMPT_TEMPLATE`)**, not a hand-written copy. The chat template inserts Qwen's default system message, so eval must call `apply_chat_template` too. Parse the answer from the `#### <value>` line and make the comparison handle LaTeX (`\frac{1}{2}`), not only plain numbers. Also score the **untuned Qwen2.5-0.5B-Instruct** as a zero row, so any improvement is measurable.
+- **N:** ~~build the eval harness on `data/gsm8k_test.jsonl` and a MATH test set.~~ **[DONE: eval.py, src/math_eval.py, src/prepare_math_test.py, scripts/run_benchmarks.py ready]**
+  1. Generate test splits:
+     ```bash
+     python src/prepare_gsm8k.py --split test --out data/gsm8k_test.jsonl
+     python src/prepare_math_test.py --out data/math_test.jsonl
+     ```
+  2. Run zero-row baseline on untuned `Qwen/Qwen2.5-0.5B-Instruct`:
+     ```bash
+     python eval.py --model Qwen/Qwen2.5-0.5B-Instruct --benchmark both --no-wandb
+     ```
+  3. Once Anagha (A) shares `checkpoints/vanilla_kd_mix/final`, evaluate vanilla baseline and generate benchmark matrix:
+     ```bash
+     python scripts/run_benchmarks.py --models Qwen/Qwen2.5-0.5B-Instruct checkpoints/vanilla_kd_mix/final
+     ```
 - **C:** ~~send canaries with count, repetition, and id prefix (section 5).~~ **[DONE: see section 5]** Record the corpus settings in the results sheet: `--n 30000`, `--types GSM,MATH`, `--seed 42`, canary file name `canaries_formatted.jsonl` and row count 2,050.
 - **Later (S):** the per-token entropy is already cached, which is the hook for the selective token selector.
 

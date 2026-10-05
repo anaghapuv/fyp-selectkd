@@ -14,9 +14,10 @@ data/
 *.h5
 *.hdf5
 
-# W&B local runs
+# W&B local runs and evaluation outputs
 wandb/
 *.wandb
+results/
 
 # Python
 __pycache__/
