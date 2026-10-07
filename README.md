@@ -18,11 +18,12 @@ Returns dict per sample:
 - teacher_topk_logprobs: [T, 50] FloatTensor
 - teacher_topk_indices: [T, 50] LongTensor
 
-### Evaluation Harness (eval.py, src/math_eval.py)
+### Evaluation Harness (eval.py, src/math_eval.py, scripts/rescore_predictions.py)
 - Prompt formatting: Uses exact `PROMPT_TEMPLATE` from `src/data.py` via tokenizer `apply_chat_template`
 - Generation: Greedy decoding (`temperature=0.0`, `max_new_tokens=512`, `do_sample=False`)
-- Answer extraction & grading: `src/math_eval.py` (`####`, `\boxed{}`, LaTeX normalization, float & algebraic equivalence)
-- Evaluation outputs: Saved to `results/{benchmark}_{model}_{timestamp}.jsonl` and summary metrics JSON
+- Answer extraction & grading: `src/math_eval.py` (`####`, `\boxed{}`, conservative `"the final answer is"` extraction, negative number preservation, LaTeX normalization, float & algebraic equivalence)
+- Rescoring utility: `scripts/rescore_predictions.py` to re-grade existing `predictions.jsonl` files without re-generating outputs
+- Evaluation outputs: Saved to `results/{model}/{benchmark}/` with `predictions.jsonl` and `metrics.json`
 - Matrix runner: `scripts/run_benchmarks.py` across Base Student, Teacher, and KD Checkpoints
 
 ## Roles

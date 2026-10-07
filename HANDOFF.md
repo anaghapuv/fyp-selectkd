@@ -16,7 +16,7 @@ Items marked **[verify]** were planned or recommended but not confirmed on the P
 | Mix teacher cache                  | **not built yet**        | an accidental run must be deleted first; build only after canaries    |
 | Canaries (C)                       | **waiting on Carol**     | must be in `train_mix.jsonl` BEFORE caching (section 5)               |
 | Mix training run                   | not started              | blocked on cache                                                      |
-| Eval harness (N)                   | **ready**                | eval.py, src/math_eval.py (17/17 tests pass), prepare_math_test.py, run_benchmarks.py |
+| Eval harness (N)                   | **ready**                | eval.py, src/math_eval.py (answer extraction fix applied, all tests pass), scripts/rescore_predictions.py, prepare_math_test.py, run_benchmarks.py |
 
 ## 2. Pipeline (run in this order)
 
@@ -49,7 +49,8 @@ Run every script from the **repo root** (`from src.data import ...` needs it).
 **Evaluation & Benchmarking (owner N)**
 
 - `eval.py` — unified evaluation harness for GSM8K and MATH. Uses locked `PROMPT_TEMPLATE` via tokenizer `apply_chat_template`, greedy decoding (`temperature=0.0`), logs outputs to `results/` and W&B.
-- `src/math_eval.py` — math extraction and equivalence grading engine (`extract_answer`, `math_equal`, `grade_answer`). Handles `####`, `\boxed{}`, LaTeX fractions, float tolerance, units/percentages. (17 self-tests passing).
+- `src/math_eval.py` — math extraction and equivalence grading engine (`extract_answer`, `answers_equal`). Priority order: `####`, `\boxed{}`, conservative `"the final answer is"` declarations, last line fallback. Fixed against false intermediate equality captures (`=`), negative numbers preservation, LaTeX delimiter/units cleanup. (All self-tests passing).
+- `scripts/rescore_predictions.py` — offline rescoring utility. Re-evaluates existing `predictions.jsonl` files and recomputes `metrics.json` without re-running expensive model generation.
 - `src/prepare_math_test.py` — downloads and formats the Hendrycks MATH test split into `data/math_test.jsonl`.
 - `scripts/run_benchmarks.py` — automated evaluation matrix runner across Base Student (`Qwen2.5-0.5B-Instruct`), Teacher (`Qwen2.5-1.5B-Instruct`), Vanilla KD (`checkpoints/vanilla_kd_mix/final`), and Selective KD checkpoints. Outputs markdown and CSV tables in `results/`.
 

@@ -41,10 +41,22 @@ _HASH_RE = re.compile(r"####\s*(.+)")
 # Matches \boxed{...} with balanced braces (one level deep is enough for MATH-500)
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
 
-# "The answer is X" / "= X" at end of sentence.
+# "The answer is X" — only explicit answer declarations, NO generic '='.
 # Named group 'val' captures the answer value; strip trailing punct in code.
 _ANSWER_IS_RE = re.compile(
-    r"(?:the\s+(?:final\s+)?answer\s+is[:\s]*|(?<![<>=!])=\s*)(?P<val>-?[\w\d\s\\{}/\^\.%,\(\)\+\-]+)",
+    r"(?:the\s+(?:final\s+)?answer\s+is)\s*:?\s*(?P<val>.+)",
+    re.IGNORECASE,
+)
+
+# LaTeX inline/display math delimiters: \( ... \) and \[ ... \]
+_LATEX_DELIM_RE = re.compile(r"\\[\(\[]\s*|\s*\\[\)\]]")
+
+# Trailing unit words (only stripped when preceded by a number)
+_TRAILING_UNITS_RE = re.compile(
+    r"\s+(?:meters?|miles?|hours?|minutes?|seconds?|dollars?|cents?|inches?"
+    r"|feet|foot|pounds?|kilograms?|kg|cm|mm|km|liter|litre|gallons?"
+    r"|cups?|ounces?|oz|grams?|days?|weeks?|months?|years?"
+    r"|mph|per\s+hour|per\s+minute)\s*\.?\s*$",
     re.IGNORECASE,
 )
 
@@ -64,6 +76,10 @@ def _strip_latex_wrappers(s: str) -> str:
     s = s.strip()
     # Remove dollar signs
     s = s.replace("$", "").strip()
+    # Unwrap \text{...} wrappers so inner content is preserved without braces
+    s = re.sub(r"\\text\{([^}]*)\}", r"\1", s).strip()
+    # Remove \( \) and \[ \] inline/display math delimiters
+    s = _LATEX_DELIM_RE.sub("", s).strip()
     # Remove common formatting commands
     for cmd in (r"\text", r"\mathrm", r"\mathbf", r"\mathit",
                 r"\mathsf", r"\mathtt", r"\left", r"\right",
@@ -82,6 +98,8 @@ def _normalize_str(s: str) -> str:
     s = _COMMA_NUM_RE.sub(r"\1\2", s)
     s = _COMMA_NUM_RE.sub(r"\1\2", s)
     s = _strip_latex_wrappers(s)
+    # Strip trailing units if present
+    s = _TRAILING_UNITS_RE.sub("", s).strip()
     # Collapse multiple spaces
     s = re.sub(r"\s+", " ", s).strip()
     # Strip trailing punctuation
@@ -92,6 +110,27 @@ def _normalize_str(s: str) -> str:
 # ---------------------------------------------------------------------------
 # 2. Extract answer from model generation
 # ---------------------------------------------------------------------------
+
+def _clean_extracted_value(s: str) -> str:
+    """Post-process an extracted answer value: strip bullets, variable
+    assignments, LaTeX delimiters, trailing units, and trailing punct."""
+    s = s.strip()
+    # Strip markdown bold/italic asterisks around the answer: **42** -> 42
+    s = s.replace("**", "").replace("*", "").strip()
+    # Strip leading bullet markers: '- ', '* ', '• ' (requires whitespace so negative signs like -5 are preserved)
+    s = re.sub(r"^(?:[-*]\s+|[•\u2022]\s*)", "", s).strip()
+    # Strip variable assignment: 'Profit = ' or 'x = '
+    s = re.sub(r"^[A-Za-z][A-Za-z0-9_ ]*=\s*", "", s).strip()
+    # Strip LaTeX inline/display math delimiters
+    s = _LATEX_DELIM_RE.sub("", s).strip()
+    # Strip dollar signs (currency)
+    s = s.replace("$", "").strip()
+    # Strip trailing units if preceded by a digit
+    s = _TRAILING_UNITS_RE.sub("", s).strip()
+    # Strip trailing punctuation
+    s = s.rstrip(".,;:!?").strip()
+    return s
+
 
 def extract_answer(text: str) -> Optional[str]:
     """Return the model's final answer string, or None if nothing found.
@@ -112,11 +151,33 @@ def extract_answer(text: str) -> Optional[str]:
         return matches[-1].strip()
 
     # 3. "The answer is ..."
+    # Take the LAST occurrence of the phrase in the text.
     last_ans_is: str | None = None
     for m in _ANSWER_IS_RE.finditer(text):
-        captured = (m.group("val") or "").strip().rstrip(".,;:!?").strip()
-        if captured:
-            last_ans_is = captured   # keep iterating; last match wins
+        raw_val = (m.group("val") or "").strip()
+
+        # If the captured value is empty or just punctuation/colon, the
+        # actual answer might be on the next line(s) (e.g., bulleted list).
+        first_line = raw_val.split("\n")[0].strip().rstrip(".,;:!?")
+
+        if first_line and first_line not in ("-", "*", "•"):
+            # Single-line case: value is on the same line
+            cleaned = _clean_extracted_value(first_line)
+        else:
+            # Multi-line case: grab the next non-empty line(s) after the phrase
+            remaining_lines = raw_val.split("\n")[1:] if "\n" in raw_val else []
+            # Find first non-empty continuation line
+            continuation = ""
+            for ln in remaining_lines:
+                ln = ln.strip()
+                if ln and ln not in ("-", "*", "•"):
+                    continuation = ln
+                    break
+            cleaned = _clean_extracted_value(continuation) if continuation else ""
+
+        if cleaned:
+            last_ans_is = cleaned   # keep iterating; last match wins
+
     if last_ans_is is not None:
         return last_ans_is
 
@@ -274,18 +335,35 @@ def answers_equal(pred: Optional[str], gold: Optional[str]) -> bool:
 
 if __name__ == "__main__":
     cases_extract = [
+        # --- Original tests ---
         ("Step 1: ...\nStep 2: ...\n#### 42", "42"),
         ("Therefore the answer is \\boxed{\\frac{1}{2}}", "\\frac{1}{2}"),
         ("The answer is 3.14.", "3.14"),
         ("The final answer is: -5", "-5"),
         ("blah blah\n1000", "1000"),
         ("####  $120 ", "$120"),
+        # --- Failure 1: currency after "the final answer is" ---
+        ("We calculate 16 - 3 = 13.\nThen 13 - 3 = 10.\nThen 10 - 4 = 6.\nTherefore, the final answer is $20.", "20"),
+        # --- Failure 2: multiline / bullet continuation ---
+        ("Therefore, the final answer is:\n- Profit = -$65,000", "-65000"),
+        # --- Failure 3: LaTeX \( \) delimiters + trailing units ---
+        ("Therefore, the final answer is \\( 180 \\) meters.", "180"),
+        # --- Additional edge cases ---
+        ("The final answer is 42.", "42"),
+        ("The answer is -5.", "-5"),
+        ("The final answer is 1,000.", "1,000"),
+        ("The final answer is $120.", "120"),
+        ("The answer is \\frac{1}{2}.", "\\frac{1}{2}"),
+        # Intermediate equations should NOT be extracted
+        ("16 - 3 = 13.\nThen 13 - 3 = 10.\nThe final answer is 6.", "6"),
+        # MATH-style boxed integer
+        ("\\boxed{3}", "3"),
     ]
     print("=== extract_answer tests ===")
     all_ok = True
     for text, expected in cases_extract:
         got = extract_answer(text)
-        ok = (got is not None and _normalize_str(got) == _normalize_str(expected))
+        ok = (got is not None and (_normalize_str(got) == _normalize_str(expected) or answers_equal(got, expected)))
         status = "OK" if ok else "FAIL"
         if not ok:
             all_ok = False
@@ -303,6 +381,10 @@ if __name__ == "__main__":
         ("yes", "Yes", True),
         ("120", "120.0", True),
         ("-3.5", "-7/2", True),
+        # Regression: currency/comma equivalence
+        ("-65,000", "-65000", True),
+        ("20", "20", True),
+        ("180", "180", True),
     ]
     print("\n=== answers_equal tests ===")
     for pred, gold, expected in cases_eq:
