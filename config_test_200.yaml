@@ -11,7 +11,7 @@ lr_scheduler: cosine
 max_seq_len: 512
 max_steps: 200
 output_dir: checkpoints/test_mix_200
-save_every: 100
+save_every: 100000
 seed: 42
 student_model: Qwen/Qwen2.5-0.5B-Instruct
 teacher_model: Qwen/Qwen2.5-1.5B-Instruct

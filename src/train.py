@@ -1,14 +1,24 @@
 """
-train.py -- Vanilla token-level KD (uniform loss over all positions).
-Memory-efficient, gradient-clipped, NaN-guarded.
+train.py -- Token-level KD training loop (vanilla, fixed-rule selective, learned selective).
+
+Modes (set in config):
+    use_selective: false                -> vanilla KD
+    use_selective: true,
+      select_mode: "greedy"             -> SelecTKD fixed rules (greedy)
+      select_mode: "spec"               -> SelecTKD fixed rules (speculative)
+      select_mode: "learned"            -> learned MLP selector (Iteration 2)
+
+Feature logging (config):
+    log_features: true
+    feature_dir: data/features
+Writes per-token features + labels to .npz shards, one per ~500 batches.
+These shards are the training data for the learned selector.
 
 Step counting: max_steps, log_every, save_every, warmup_steps all count OPTIMIZER
 steps (each one = grad_accum_steps micro-batches of batch_size samples).
 
-Precision: by default the student keeps fp32 master weights and runs the forward
-pass under bf16 autocast. Pure bf16 weights silently drop AdamW updates at
-LR 1e-5 (bf16 has ~3 significant digits). Set fp32_master_weights: false to go
-back to pure bf16 if memory is tight.
+Precision: default fp32 master weights + bf16 autocast. Set fp32_master_weights: false
+for pure bf16 if memory is very tight.
 """
 import os
 import sys
@@ -16,11 +26,11 @@ import time
 import argparse
 from pathlib import Path
 
-# Reduces fragmentation OOMs on a 12 GB card; must be set before CUDA initialises.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import yaml
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_scheduler
 from tqdm import tqdm
@@ -30,12 +40,14 @@ from src.data import build_dataloader
 
 DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
 
+FEATURE_DIM = 8  # matches extract_features()
 
-def vanilla_kd_loss(student_logits, teacher_topk_logprobs, teacher_topk_indices,
-                    labels, temperature=1.0, loss_type="forward_kl"):
-    # Alignment contract (src/data.py): student logits and teacher entries at
-    # position t both predict token t+1, so position t is trained iff
-    # labels[t+1] is an answer token.
+
+# ---------------------------------------------------------------------------
+# Loss (per-token)
+# ---------------------------------------------------------------------------
+def kd_loss_per_token(student_logits, teacher_topk_logprobs, teacher_topk_indices,
+                      labels, temperature=1.0, loss_type="forward_kl"):
     student_logits = student_logits[:, :-1]
     teacher_topk_logprobs = teacher_topk_logprobs[:, :-1]
     teacher_topk_indices = teacher_topk_indices[:, :-1]
@@ -45,7 +57,7 @@ def vanilla_kd_loss(student_logits, teacher_topk_logprobs, teacher_topk_indices,
     device = student_logits.device
 
     if mask.sum() == 0:
-        return torch.tensor(0.0, device=device, requires_grad=True)
+        return torch.zeros(B, T, device=device), mask
 
     if loss_type == "hard_ce":
         teacher_argmax = teacher_topk_indices[:, :, 0]
@@ -55,7 +67,6 @@ def vanilla_kd_loss(student_logits, teacher_topk_logprobs, teacher_topk_indices,
             reduction="none",
         ).reshape(B, T)
     elif loss_type in ("forward_kl", "reverse_kl"):
-        # Skip the [B, T, V] copy when T == 1.
         student_logits_scaled = student_logits / temperature if temperature != 1.0 else student_logits
         lse = torch.logsumexp(student_logits_scaled, dim=-1, keepdim=True)
 
@@ -77,11 +88,85 @@ def vanilla_kd_loss(student_logits, teacher_topk_logprobs, teacher_topk_indices,
     else:
         raise ValueError(f"Unknown loss_type: {loss_type}")
 
+    return loss_per_token, mask
+
+
+def vanilla_kd_loss(student_logits, teacher_topk_logprobs, teacher_topk_indices,
+                    labels, temperature=1.0, loss_type="forward_kl"):
+    loss_per_token, mask = kd_loss_per_token(
+        student_logits, teacher_topk_logprobs, teacher_topk_indices, labels,
+        temperature=temperature, loss_type=loss_type,
+    )
     loss_per_token = loss_per_token * mask.float()
-    loss = loss_per_token.sum() / mask.sum().clamp(min=1)
-    return loss
+    return loss_per_token.sum() / mask.sum().clamp(min=1)
 
 
+def selective_kd_loss(student_logits, teacher_topk_logprobs, teacher_topk_indices,
+                      labels, weights, temperature=1.0, loss_type="forward_kl"):
+    loss_per_token, mask = kd_loss_per_token(
+        student_logits, teacher_topk_logprobs, teacher_topk_indices, labels,
+        temperature=temperature, loss_type=loss_type,
+    )
+    w = weights[:, :-1] * mask.float()
+    loss_per_token = loss_per_token * w
+    return loss_per_token.sum() / w.sum().clamp(min=1)
+
+
+# ---------------------------------------------------------------------------
+# Feature extraction
+# ---------------------------------------------------------------------------
+def extract_features(student_logits, teacher_topk_logprobs, teacher_topk_indices):
+    """
+    Returns features [B, T, 8] (full, unshifted) and acceptance label [B, T].
+    """
+    with torch.no_grad():
+        student_log_probs = F.log_softmax(student_logits.float(), dim=-1)
+        student_probs = student_log_probs.exp()
+        student_entropy = -(student_probs * student_log_probs).sum(dim=-1)
+
+        teacher_probs = F.softmax(teacher_topk_logprobs.float(), dim=-1)
+        teacher_log_probs = torch.log(teacher_probs.clamp(min=1e-9))
+        teacher_entropy = -(teacher_probs * teacher_log_probs).sum(dim=-1)
+        teacher_max_prob = teacher_probs.max(dim=-1).values
+
+        student_argmax = student_logits.argmax(dim=-1, keepdim=True)
+        teacher_argmax = teacher_topk_indices[:, :, 0:1]
+        argmax_agree = (student_argmax == teacher_argmax).float().squeeze(-1)
+        in_top5 = (teacher_topk_indices[:, :, :5] == student_argmax).any(dim=-1).float()
+        in_top50 = (teacher_topk_indices == student_argmax).any(dim=-1).float()
+
+        teacher_top1 = teacher_topk_indices[:, :, 0]
+        teacher_top1_student_logprob = torch.gather(
+            student_log_probs, dim=-1, index=teacher_top1.unsqueeze(-1)
+        ).squeeze(-1)
+        import math
+        norm_factor = math.log(student_logits.shape[-1])
+        teacher_top1_student_rank = (teacher_top1_student_logprob / norm_factor).clamp(min=-1.0, max=0.0)
+
+        student_log_probs_topk = torch.gather(
+            student_log_probs, dim=-1,
+            index=teacher_topk_indices
+        )
+        per_token_kl = (teacher_probs * (teacher_log_probs - student_log_probs_topk)).sum(dim=-1)
+
+        features = torch.stack([
+            student_entropy,
+            teacher_entropy,
+            teacher_max_prob,
+            argmax_agree,
+            in_top5,
+            in_top50,
+            teacher_top1_student_rank,
+            per_token_kl,
+        ], dim=-1)
+
+        label = in_top5
+    return features, label
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint save
+# ---------------------------------------------------------------------------
 def save_checkpoint(student, tokenizer, path):
     path.mkdir(parents=True, exist_ok=True)
     student.save_pretrained(path)
@@ -89,6 +174,28 @@ def save_checkpoint(student, tokenizer, path):
     print(f"[A] Checkpoint saved: {path}")
 
 
+# ---------------------------------------------------------------------------
+# Feature buffer helpers
+# ---------------------------------------------------------------------------
+def flush_feature_buffer(buffer, feature_dir, shard_idx):
+    """
+    Concatenate all features in the buffer into a single [N, F] array,
+    ignoring the time dimension. Each row is one (token position, features) pair.
+    """
+    import numpy as np
+    feats = np.concatenate([b["features"].reshape(-1, FEATURE_DIM) for b in buffer], axis=0)
+    masks = np.concatenate([b["loss_mask"].reshape(-1) for b in buffer], axis=0)
+    # Keep only completion tokens
+    feats = feats[masks]
+    out_path = feature_dir / f"shard_{shard_idx:04d}.npz"
+    np.savez_compressed(out_path, features=feats.astype("float16"))
+    print(f"[A] Feature shard written: {out_path}  shape={feats.shape}")
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Main training
+# ---------------------------------------------------------------------------
 def train(config, args):
     torch.manual_seed(config["seed"])
 
@@ -98,9 +205,42 @@ def train(config, args):
         print(f"[A] GPU: {torch.cuda.get_device_name(0)}")
         print(f"[A] VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
 
+    use_selective = bool(config.get("use_selective", False))
+    select_mode = config.get("select_mode", "greedy")
+    log_features = bool(config.get("log_features", False))
+    feature_dir = Path(config.get("feature_dir", "data/features"))
+    feature_flush_every = int(config.get("feature_flush_every", 500))
+
+    if use_selective and select_mode in ("greedy", "spec"):
+        from src.selector import select as fixed_select, compute_tar
+        print(f"[A] Fixed-rule selective: k={config.get('select_k', 5)}, "
+              f"beta={config.get('select_beta', 0.01)}, mode={select_mode}")
+
+    mlp = None
+    if use_selective and select_mode == "learned":
+        from src.selector import TokenImportanceMLP
+        ckpt = config.get("selector_ckpt", None)
+        if ckpt is None or not Path(ckpt).exists():
+            raise FileNotFoundError(
+                f"select_mode=learned requires selector_ckpt. Got: {ckpt}"
+            )
+        mlp = TokenImportanceMLP(n_features=config.get("selector_n_features", FEATURE_DIM),
+                                 hidden=config.get("selector_hidden", 64))
+        mlp.load_state_dict(torch.load(ckpt, map_location=device))
+        mlp.to(device).eval()
+        print(f"[A] Learned selector loaded from {ckpt}")
+
+    if not use_selective:
+        print(f"[A] Vanilla mode: uniform loss")
+
+    if log_features:
+        feature_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[A] Feature logging ON -> {feature_dir} (flush every {feature_flush_every} batches)")
+        feature_buffer = []
+        feature_shard_idx = 0
+
     compute_dtype = DTYPES[config["dtype"]]
     fp32_master = config.get("fp32_master_weights", True)
-    # fp16 autocast would need a GradScaler; only bf16 autocast is supported here.
     use_autocast = device.type == "cuda" and fp32_master and compute_dtype == torch.bfloat16
     weight_dtype = torch.float32 if fp32_master else compute_dtype
 
@@ -128,14 +268,12 @@ def train(config, args):
     max_steps = config["max_steps"]
     grad_accum = config["grad_accum_steps"]
     warmup_steps = config.get("warmup_steps", 0)
-    if warmup_steps >= max_steps:
-        print(f"[A] WARNING: warmup_steps {warmup_steps} >= max_steps {max_steps}; LR never reaches its peak")
 
     optimizer = torch.optim.AdamW(
         student.parameters(),
         lr=float(config["learning_rate"]),
         weight_decay=float(config["weight_decay"]),
-        fused=device.type == "cuda",  # avoids foreach's param-sized temporaries
+        fused=device.type == "cuda",
     )
     scheduler = get_scheduler(
         config.get("lr_scheduler", "cosine"), optimizer,
@@ -144,8 +282,6 @@ def train(config, args):
 
     wandb = None
     if not args.no_wandb:
-        # Imported lazily: wandb 0.17.8 needs distutils, which Python 3.12 dropped
-        # (pip install setuptools fixes it), so --no-wandb runs shouldn't depend on it.
         import wandb
         wandb.init(
             project=config["wandb_project"],
@@ -162,18 +298,22 @@ def train(config, args):
 
     samples_per_step = config["batch_size"] * grad_accum
     print(f"[A] Starting training for {max_steps} optimizer steps "
-          f"({samples_per_step} samples/step, {max_steps * samples_per_step / len(dataloader.dataset):.2f} epochs)")
-    global_step = 0      # optimizer steps
-    micro_step = 0       # micro-batches (forward/backward passes)
-    running_loss = 0.0   # summed over micro-batches since the last log
+          f"({samples_per_step} samples/step, "
+          f"{max_steps * samples_per_step / len(dataloader.dataset):.2f} epochs)")
+
+    global_step = 0
+    micro_step = 0
+    running_loss = 0.0
+    running_tar = 0.0
     running_count = 0
-    skipped_batches = 0  # micro-batches with NaN/Inf loss (no backward)
-    skipped_updates = 0  # optimizer steps skipped for NaN/Inf grad norm
+    skipped_batches = 0
+    skipped_updates = 0
     tokens_seen = 0
     t_start = time.time()
 
     optimizer.zero_grad(set_to_none=True)
     pbar = tqdm(total=max_steps, desc="train")
+    position_ids_template = None
 
     while global_step < max_steps:
         for batch in dataloader:
@@ -186,14 +326,71 @@ def train(config, args):
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast):
                 outputs = student(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
 
-            loss = vanilla_kd_loss(
-                student_logits=outputs.logits.float(),
-                teacher_topk_logprobs=teacher_topk_logprobs,
-                teacher_topk_indices=teacher_topk_indices,
-                labels=labels,
-                temperature=config["kd_temperature"],
-                loss_type=config["loss_type"],
-            )
+            student_logits = outputs.logits.float()
+
+            features = None
+            if log_features or (use_selective and select_mode == "learned"):
+                features, _ = extract_features(
+                    student_logits, teacher_topk_logprobs, teacher_topk_indices
+                )
+
+            if log_features:
+                feature_buffer.append({
+                    "features": features.cpu().numpy().astype("float16"),
+                    "loss_mask": (labels != -100).cpu().numpy(),
+                })
+                if len(feature_buffer) >= feature_flush_every:
+                    flush_feature_buffer(feature_buffer, feature_dir, feature_shard_idx)
+                    feature_buffer = []
+                    feature_shard_idx += 1
+
+            if use_selective:
+                B, T = labels.shape
+                if position_ids_template is None or position_ids_template.shape[1] != T:
+                    position_ids_template = torch.arange(T, device=device).unsqueeze(0).expand(B, T)
+
+                if select_mode in ("greedy", "spec"):
+                    weights, _ = fixed_select(
+                        student_logits=student_logits,
+                        teacher_topk_logprobs=teacher_topk_logprobs,
+                        teacher_topk_indices=teacher_topk_indices,
+                        labels=labels,
+                        position_ids=position_ids_template,
+                        k=config.get("select_k", 5),
+                        beta=config.get("select_beta", 0.01),
+                        mode=select_mode,
+                    )
+                    tar = compute_tar(weights, labels)
+                elif select_mode == "learned":
+                    with torch.no_grad():
+                        pred = mlp(features)
+                    beta = config.get("select_beta", 0.01)
+                    weights = beta + (1.0 - beta) * pred
+                    mask_t = (labels != -100).float()
+                    tar = ((weights > 0.5).float() * mask_t).sum() / mask_t.sum().clamp(min=1)
+                    tar = tar.item()
+                else:
+                    raise ValueError(f"Unknown select_mode: {select_mode}")
+
+                loss = selective_kd_loss(
+                    student_logits=student_logits,
+                    teacher_topk_logprobs=teacher_topk_logprobs,
+                    teacher_topk_indices=teacher_topk_indices,
+                    labels=labels,
+                    weights=weights,
+                    temperature=config["kd_temperature"],
+                    loss_type=config["loss_type"],
+                )
+                running_tar += tar
+            else:
+                loss = vanilla_kd_loss(
+                    student_logits=student_logits,
+                    teacher_topk_logprobs=teacher_topk_logprobs,
+                    teacher_topk_indices=teacher_topk_indices,
+                    labels=labels,
+                    temperature=config["kd_temperature"],
+                    loss_type=config["loss_type"],
+                )
 
             micro_step += 1
             tokens_seen += int(attention_mask.sum())
@@ -202,9 +399,10 @@ def train(config, args):
                 running_loss += loss.item()
                 running_count += 1
             else:
-                # Drop only this micro-batch; keep the gradients already accumulated.
                 skipped_batches += 1
-            del outputs, loss
+            del outputs, loss, student_logits
+            if features is not None:
+                del features
 
             if micro_step % grad_accum != 0:
                 continue
@@ -223,13 +421,23 @@ def train(config, args):
                 elapsed = time.time() - t_start
                 tok_per_sec = tokens_seen / max(elapsed, 1e-6)
                 avg_loss = running_loss / max(running_count, 1)
+                avg_tar = running_tar / max(running_count, 1) if use_selective else 0.0
                 lr = scheduler.get_last_lr()[0]
                 mem_gb = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
-                print(f"[A] step {global_step} | loss {avg_loss:.4f} | lr {lr:.2e} | "
-                      f"grad_norm {grad_norm:.3f} | skipped {skipped_batches}/{skipped_updates} | "
-                      f"tok/s {tok_per_sec:.0f} | peak mem {mem_gb:.1f} GB")
+
+                if use_selective:
+                    print(f"[A] step {global_step} | loss {avg_loss:.4f} | TAR {avg_tar:.4f} | "
+                          f"lr {lr:.2e} | grad_norm {grad_norm:.3f} | "
+                          f"skipped {skipped_batches}/{skipped_updates} | "
+                          f"tok/s {tok_per_sec:.0f} | peak mem {mem_gb:.1f} GB")
+                else:
+                    print(f"[A] step {global_step} | loss {avg_loss:.4f} | "
+                          f"lr {lr:.2e} | grad_norm {grad_norm:.3f} | "
+                          f"skipped {skipped_batches}/{skipped_updates} | "
+                          f"tok/s {tok_per_sec:.0f} | peak mem {mem_gb:.1f} GB")
+
                 if use_wandb:
-                    wandb.log({
+                    log_dict = {
                         "train/loss": avg_loss,
                         "train/lr": lr,
                         "train/grad_norm": float(grad_norm),
@@ -238,8 +446,12 @@ def train(config, args):
                         "train/skipped_updates": skipped_updates,
                         "train/peak_mem_gb": mem_gb,
                         "train/step": global_step,
-                    }, step=global_step)
+                    }
+                    if use_selective:
+                        log_dict["train/tar"] = avg_tar
+                    wandb.log(log_dict, step=global_step)
                 running_loss = 0.0
+                running_tar = 0.0
                 running_count = 0
 
             if global_step % config["save_every"] == 0 and global_step < max_steps:
@@ -250,6 +462,9 @@ def train(config, args):
 
     pbar.close()
 
+    if log_features and feature_buffer:
+        flush_feature_buffer(feature_buffer, feature_dir, feature_shard_idx)
+
     final_path = output_dir / "final"
     save_checkpoint(student, tokenizer, final_path)
     print(f"[A] Final checkpoint: {final_path}")
@@ -258,8 +473,7 @@ def train(config, args):
         wandb.finish()
 
     print(f"[A] Done. Total time: {(time.time() - t_start) / 60:.1f} min")
-    print(f"[A] Skipped {skipped_batches} micro-batches (NaN/Inf loss) and "
-          f"{skipped_updates} updates (NaN/Inf grad norm)")
+    print(f"[A] Skipped {skipped_batches} micro-batches, {skipped_updates} updates")
 
 
 def main():

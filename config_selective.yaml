@@ -1,0 +1,30 @@
+seed: 42
+student_model: Qwen/Qwen2.5-0.5B-Instruct
+teacher_model: Qwen/Qwen2.5-1.5B-Instruct
+train_file: data/train_mix.jsonl
+cache_dir: data/teacher_cache_mix
+
+max_seq_len: 512
+batch_size: 1
+grad_accum_steps: 16
+learning_rate: 1.0e-05
+weight_decay: 0.01
+max_steps: 2000
+warmup_steps: 100
+lr_scheduler: cosine
+grad_clip: 1.0
+dtype: bfloat16
+
+output_dir: checkpoints/selective_kd_mix
+save_every: 1000
+log_every: 10
+wandb_project: fyp-selectkd
+wandb_run_name: selective-kd-mix-k5
+
+kd_temperature: 1.0
+loss_type: forward_kl
+
+use_selective: true
+select_k: 5
+select_beta: 0.01
+select_mode: greedy
