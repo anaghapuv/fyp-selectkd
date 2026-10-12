@@ -11,14 +11,8 @@ Modes (set in config):
 Feature logging (config):
     log_features: true
     feature_dir: data/features
-Writes per-token features + labels to .npz shards, one per ~500 batches.
-These shards are the training data for the learned selector.
-
-Step counting: max_steps, log_every, save_every, warmup_steps all count OPTIMIZER
-steps (each one = grad_accum_steps micro-batches of batch_size samples).
-
-Precision: default fp32 master weights + bf16 autocast. Set fp32_master_weights: false
-for pure bf16 if memory is very tight.
+Writes per-token features to .npz shards, one per ~500 batches.
+Feature vector = 16 dims: 8 distributional + 8 reasoning (v2).
 """
 import os
 import sys
@@ -40,12 +34,9 @@ from src.data import build_dataloader
 
 DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
 
-FEATURE_DIM = 8  # matches extract_features()
+FEATURE_DIM = 16  # 8 distributional + 8 reasoning
 
 
-# ---------------------------------------------------------------------------
-# Loss (per-token)
-# ---------------------------------------------------------------------------
 def kd_loss_per_token(student_logits, teacher_topk_logprobs, teacher_topk_indices,
                       labels, temperature=1.0, loss_type="forward_kl"):
     student_logits = student_logits[:, :-1]
@@ -69,17 +60,13 @@ def kd_loss_per_token(student_logits, teacher_topk_logprobs, teacher_topk_indice
     elif loss_type in ("forward_kl", "reverse_kl"):
         student_logits_scaled = student_logits / temperature if temperature != 1.0 else student_logits
         lse = torch.logsumexp(student_logits_scaled, dim=-1, keepdim=True)
-
         student_at_topk = torch.gather(
-            student_logits_scaled, dim=-1,
-            index=teacher_topk_indices.to(device)
+            student_logits_scaled, dim=-1, index=teacher_topk_indices.to(device)
         )
         student_log_probs_topk = student_at_topk - lse
-
         teacher_probs_topk = F.softmax(teacher_topk_logprobs.float() / temperature, dim=-1)
         teacher_probs_topk = teacher_probs_topk.clamp(min=1e-9)
         log_p = torch.log(teacher_probs_topk)
-
         if loss_type == "forward_kl":
             loss_per_token = (teacher_probs_topk * (log_p - student_log_probs_topk)).sum(dim=-1)
         else:
@@ -112,13 +99,8 @@ def selective_kd_loss(student_logits, teacher_topk_logprobs, teacher_topk_indice
     return loss_per_token.sum() / w.sum().clamp(min=1)
 
 
-# ---------------------------------------------------------------------------
-# Feature extraction
-# ---------------------------------------------------------------------------
-def extract_features(student_logits, teacher_topk_logprobs, teacher_topk_indices):
-    """
-    Returns features [B, T, 8] (full, unshifted) and acceptance label [B, T].
-    """
+def extract_features(student_logits, teacher_topk_logprobs, teacher_topk_indices,
+                     input_ids=None, tokenizer=None):
     with torch.no_grad():
         student_log_probs = F.log_softmax(student_logits.float(), dim=-1)
         student_probs = student_log_probs.exp()
@@ -144,29 +126,73 @@ def extract_features(student_logits, teacher_topk_logprobs, teacher_topk_indices
         teacher_top1_student_rank = (teacher_top1_student_logprob / norm_factor).clamp(min=-1.0, max=0.0)
 
         student_log_probs_topk = torch.gather(
-            student_log_probs, dim=-1,
-            index=teacher_topk_indices
+            student_log_probs, dim=-1, index=teacher_topk_indices
         )
         per_token_kl = (teacher_probs * (teacher_log_probs - student_log_probs_topk)).sum(dim=-1)
 
+        B, T = student_logits.shape[:2]
+        device = student_logits.device
+
+        rel_pos = torch.arange(T, device=device).float() / max(T - 1, 1)
+        rel_pos = rel_pos.unsqueeze(0).expand(B, T)
+
+        dist_newline = torch.zeros(B, T, device=device)
+        follows_eq   = torch.zeros(B, T, device=device)
+        in_num_expr  = torch.zeros(B, T, device=device)
+        is_digit_tok = torch.zeros(B, T, device=device)
+        is_operator  = torch.zeros(B, T, device=device)
+        after_hash   = torch.zeros(B, T, device=device)
+        step_idx     = torch.zeros(B, T, device=device)
+
+        if input_ids is not None and tokenizer is not None:
+            operators = set("+-*/=<>")
+            ids = input_ids.cpu().tolist()
+            decode_cache = {}
+            for tok_id in set(t for seq in ids for t in seq):
+                try:
+                    decode_cache[tok_id] = tokenizer.decode([tok_id], skip_special_tokens=True)
+                except Exception:
+                    decode_cache[tok_id] = ""
+
+            for b in range(B):
+                last_newline = -1
+                after_eq = False
+                step_count = 0
+                seen_hash = False
+                for t in range(T):
+                    tok = decode_cache.get(ids[b][t], "").strip()
+                    if len(tok) == 0:
+                        tok = " "
+                    dist_newline[b, t] = float(t - last_newline) if last_newline >= 0 else float(t)
+                    is_digit_tok[b, t] = 1.0 if tok.isdigit() else 0.0
+                    is_operator[b, t]  = 1.0 if any(c in operators for c in tok) else 0.0
+                    follows_eq[b, t]   = 1.0 if after_eq else 0.0
+                    after_eq = tok.endswith("=")
+                    in_num_expr[b, t]  = 1.0 if (is_digit_tok[b, t] or is_operator[b, t]) else 0.0
+                    if "###" in tok:
+                        seen_hash = True
+                    after_hash[b, t] = 1.0 if seen_hash else 0.0
+                    step_idx[b, t] = float(step_count)
+                    if "\n" in tok:
+                        last_newline = t
+                        step_count += 1
+
+        step_idx_norm     = step_idx / (step_idx.max() + 1e-6)
+        dist_newline_norm = dist_newline / (T - 1 + 1e-6)
+
         features = torch.stack([
-            student_entropy,
-            teacher_entropy,
-            teacher_max_prob,
-            argmax_agree,
-            in_top5,
-            in_top50,
-            teacher_top1_student_rank,
-            per_token_kl,
+            student_entropy, teacher_entropy, teacher_max_prob,
+            argmax_agree, in_top5, in_top50,
+            teacher_top1_student_rank, per_token_kl,
+            rel_pos, dist_newline_norm, follows_eq, in_num_expr,
+            is_digit_tok, is_operator, after_hash, step_idx_norm,
         ], dim=-1)
 
         label = in_top5
+
     return features, label
 
 
-# ---------------------------------------------------------------------------
-# Checkpoint save
-# ---------------------------------------------------------------------------
 def save_checkpoint(student, tokenizer, path):
     path.mkdir(parents=True, exist_ok=True)
     student.save_pretrained(path)
@@ -174,18 +200,10 @@ def save_checkpoint(student, tokenizer, path):
     print(f"[A] Checkpoint saved: {path}")
 
 
-# ---------------------------------------------------------------------------
-# Feature buffer helpers
-# ---------------------------------------------------------------------------
 def flush_feature_buffer(buffer, feature_dir, shard_idx):
-    """
-    Concatenate all features in the buffer into a single [N, F] array,
-    ignoring the time dimension. Each row is one (token position, features) pair.
-    """
     import numpy as np
     feats = np.concatenate([b["features"].reshape(-1, FEATURE_DIM) for b in buffer], axis=0)
     masks = np.concatenate([b["loss_mask"].reshape(-1) for b in buffer], axis=0)
-    # Keep only completion tokens
     feats = feats[masks]
     out_path = feature_dir / f"shard_{shard_idx:04d}.npz"
     np.savez_compressed(out_path, features=feats.astype("float16"))
@@ -193,9 +211,6 @@ def flush_feature_buffer(buffer, feature_dir, shard_idx):
     return out_path
 
 
-# ---------------------------------------------------------------------------
-# Main training
-# ---------------------------------------------------------------------------
 def train(config, args):
     torch.manual_seed(config["seed"])
 
@@ -331,7 +346,8 @@ def train(config, args):
             features = None
             if log_features or (use_selective and select_mode == "learned"):
                 features, _ = extract_features(
-                    student_logits, teacher_topk_logprobs, teacher_topk_indices
+                    student_logits, teacher_topk_logprobs, teacher_topk_indices,
+                    input_ids=input_ids, tokenizer=tokenizer,
                 )
 
             if log_features:

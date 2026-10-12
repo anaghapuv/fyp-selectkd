@@ -16,7 +16,7 @@ grad_clip: 1.0
 dtype: bfloat16
 
 output_dir: checkpoints/selective_kd_mix
-save_every: 1000
+save_every: 2000
 log_every: 10
 wandb_project: fyp-selectkd
 wandb_run_name: selective-kd-mix-k5
