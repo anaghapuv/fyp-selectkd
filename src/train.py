@@ -1,18 +1,18 @@
 """
-train.py -- Token-level KD training loop (vanilla, fixed-rule selective, learned selective).
+train.py -- Token-level KD training loop.
 
-Modes (set in config):
-    use_selective: false                -> vanilla KD
+Modes (config-driven):
+    use_selective: false                    -> vanilla KD (uniform loss)
     use_selective: true,
-      select_mode: "greedy"             -> SelecTKD fixed rules (greedy)
-      select_mode: "spec"               -> SelecTKD fixed rules (speculative)
-      select_mode: "learned"            -> learned MLP selector (Iteration 2)
+      select_mode: "greedy"                 -> fixed-rule SelecTKD (student argmax in teacher top-k)
+      select_mode: "spec"                   -> fixed-rule SelecTKD (speculative)
+      select_mode: "learned"                -> MLP as hard filter (weight in {beta, 1})
+      select_mode: "adaptive_beta"          -> MLP predicts per-token down-weight (Pivot A)
 
-Feature logging (config):
+Feature logging:
     log_features: true
     feature_dir: data/features
-Writes per-token features to .npz shards, one per ~500 batches.
-Feature vector = 16 dims: 8 distributional + 8 reasoning (v2).
+    16-dim features per token: 8 distributional + 8 reasoning.
 """
 import os
 import sys
@@ -34,9 +34,12 @@ from src.data import build_dataloader
 
 DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
 
-FEATURE_DIM = 16  # 8 distributional + 8 reasoning
+FEATURE_DIM = 16
 
 
+# ---------------------------------------------------------------------------
+# Loss
+# ---------------------------------------------------------------------------
 def kd_loss_per_token(student_logits, teacher_topk_logprobs, teacher_topk_indices,
                       labels, temperature=1.0, loss_type="forward_kl"):
     student_logits = student_logits[:, :-1]
@@ -99,6 +102,9 @@ def selective_kd_loss(student_logits, teacher_topk_logprobs, teacher_topk_indice
     return loss_per_token.sum() / w.sum().clamp(min=1)
 
 
+# ---------------------------------------------------------------------------
+# Features
+# ---------------------------------------------------------------------------
 def extract_features(student_logits, teacher_topk_logprobs, teacher_topk_indices,
                      input_ids=None, tokenizer=None):
     with torch.no_grad():
@@ -211,6 +217,9 @@ def flush_feature_buffer(buffer, feature_dir, shard_idx):
     return out_path
 
 
+# ---------------------------------------------------------------------------
+# Main training
+# ---------------------------------------------------------------------------
 def train(config, args):
     torch.manual_seed(config["seed"])
 
@@ -232,18 +241,18 @@ def train(config, args):
               f"beta={config.get('select_beta', 0.01)}, mode={select_mode}")
 
     mlp = None
-    if use_selective and select_mode == "learned":
+    if use_selective and select_mode in ("learned", "adaptive_beta"):
         from src.selector import TokenImportanceMLP
         ckpt = config.get("selector_ckpt", None)
         if ckpt is None or not Path(ckpt).exists():
             raise FileNotFoundError(
-                f"select_mode=learned requires selector_ckpt. Got: {ckpt}"
+                f"select_mode={select_mode} requires selector_ckpt. Got: {ckpt}"
             )
         mlp = TokenImportanceMLP(n_features=config.get("selector_n_features", FEATURE_DIM),
                                  hidden=config.get("selector_hidden", 64))
         mlp.load_state_dict(torch.load(ckpt, map_location=device))
         mlp.to(device).eval()
-        print(f"[A] Learned selector loaded from {ckpt}")
+        print(f"[A] Learned selector loaded from {ckpt} (mode={select_mode})")
 
     if not use_selective:
         print(f"[A] Vanilla mode: uniform loss")
@@ -344,7 +353,7 @@ def train(config, args):
             student_logits = outputs.logits.float()
 
             features = None
-            if log_features or (use_selective and select_mode == "learned"):
+            if log_features or (use_selective and select_mode in ("learned", "adaptive_beta")):
                 features, _ = extract_features(
                     student_logits, teacher_topk_logprobs, teacher_topk_indices,
                     input_ids=input_ids, tokenizer=tokenizer,
@@ -377,7 +386,9 @@ def train(config, args):
                         mode=select_mode,
                     )
                     tar = compute_tar(weights, labels)
+
                 elif select_mode == "learned":
+                    # Hard filter: weight in {beta, 1} based on MLP threshold
                     with torch.no_grad():
                         pred = mlp(features)
                     beta = config.get("select_beta", 0.01)
@@ -385,6 +396,22 @@ def train(config, args):
                     mask_t = (labels != -100).float()
                     tar = ((weights > 0.5).float() * mask_t).sum() / mask_t.sum().clamp(min=1)
                     tar = tar.item()
+
+                elif select_mode == "adaptive_beta":
+                    # Up-weight variant: base weight 1.0 for all tokens,
+                    # MLP adds a bonus for important ones.
+                    with torch.no_grad():
+                        pred = mlp(features)  # [B, T] in [0, 1]
+
+                    alpha = config.get("alpha", 1.0)
+                    # weights in [1.0, 1.0 + alpha]
+                    weights = 1.0 + alpha * pred
+
+                    mask_t = (labels != -100).float()
+                    # TAR here = fraction of tokens with high MLP weight
+                    tar = ((pred > 0.5).float() * mask_t).sum() / mask_t.sum().clamp(min=1)
+                    tar = tar.item()
+
                 else:
                     raise ValueError(f"Unknown select_mode: {select_mode}")
 
@@ -398,6 +425,7 @@ def train(config, args):
                     loss_type=config["loss_type"],
                 )
                 running_tar += tar
+
             else:
                 loss = vanilla_kd_loss(
                     student_logits=student_logits,

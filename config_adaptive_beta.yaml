@@ -1,0 +1,33 @@
+seed: 42
+student_model: Qwen/Qwen2.5-0.5B-Instruct
+teacher_model: Qwen/Qwen2.5-1.5B-Instruct
+train_file: data/train_mix.jsonl
+cache_dir: data/teacher_cache_mix
+
+max_seq_len: 512
+batch_size: 1
+grad_accum_steps: 16
+learning_rate: 1.0e-05
+weight_decay: 0.01
+max_steps: 2000
+warmup_steps: 100
+lr_scheduler: cosine
+grad_clip: 1.0
+dtype: bfloat16
+
+output_dir: /tmp/checkpoints/adaptive_beta_v1
+save_every: 2000
+log_every: 10
+wandb_project: fyp-selectkd
+wandb_run_name: adaptive-beta-v1
+
+kd_temperature: 1.0
+loss_type: forward_kl
+
+use_selective: true
+select_mode: adaptive_beta
+selector_ckpt: checkpoints/selector_mlp/mlp_v3.pt
+selector_n_features: 16
+selector_hidden: 64
+beta_floor: 0.001
+beta_range: 0.5
