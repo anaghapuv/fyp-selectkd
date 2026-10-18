@@ -4,15 +4,14 @@ train.py -- Token-level KD training loop.
 Modes (config-driven):
     use_selective: false                    -> vanilla KD (uniform loss)
     use_selective: true,
-      select_mode: "greedy"                 -> fixed-rule SelecTKD (student argmax in teacher top-k)
+      select_mode: "greedy"                 -> fixed-rule SelecTKD
       select_mode: "spec"                   -> fixed-rule SelecTKD (speculative)
-      select_mode: "learned"                -> MLP as hard filter (weight in {beta, 1})
-      select_mode: "adaptive_beta"          -> MLP predicts per-token down-weight (Pivot A)
+      select_mode: "learned"                -> MLP hard filter
+      select_mode: "adaptive_beta"          -> MLP per-token up-weight
 
-Feature logging:
-    log_features: true
-    feature_dir: data/features
-    16-dim features per token: 8 distributional + 8 reasoning.
+Optional: pushes each checkpoint to HuggingFace Hub so Kaggle sessions
+that die mid-run still leave persistent artifacts. Set config key
+`hf_push_repo` to a model repo id (e.g. "anaghapuv/adaptive-beta-v2-kaggle").
 """
 import os
 import sys
@@ -199,11 +198,29 @@ def extract_features(student_logits, teacher_topk_logprobs, teacher_topk_indices
     return features, label
 
 
-def save_checkpoint(student, tokenizer, path):
+# ---------------------------------------------------------------------------
+# Checkpoint saving (local + optional HF push)
+# ---------------------------------------------------------------------------
+def save_checkpoint(student, tokenizer, path, hf_repo=None, hf_tag=None):
     path.mkdir(parents=True, exist_ok=True)
     student.save_pretrained(path)
     tokenizer.save_pretrained(path)
     print(f"[A] Checkpoint saved: {path}")
+
+    if hf_repo is not None:
+        try:
+            from huggingface_hub import HfApi
+            api = HfApi()
+            tag = hf_tag if hf_tag is not None else path.name
+            api.upload_folder(
+                folder_path=str(path),
+                repo_id=hf_repo,
+                repo_type="model",
+                path_in_repo=tag,
+            )
+            print(f"[A] Pushed to HF: {hf_repo}/{tag}")
+        except Exception as e:
+            print(f"[A] HF push failed (non-fatal): {type(e).__name__}: {e}")
 
 
 def flush_feature_buffer(buffer, feature_dir, shard_idx):
@@ -234,6 +251,9 @@ def train(config, args):
     log_features = bool(config.get("log_features", False))
     feature_dir = Path(config.get("feature_dir", "data/features"))
     feature_flush_every = int(config.get("feature_flush_every", 500))
+    hf_repo = config.get("hf_push_repo", None)
+    if hf_repo:
+        print(f"[A] HF push enabled -> {hf_repo}")
 
     if use_selective and select_mode in ("greedy", "spec"):
         from src.selector import select as fixed_select, compute_tar
@@ -388,7 +408,6 @@ def train(config, args):
                     tar = compute_tar(weights, labels)
 
                 elif select_mode == "learned":
-                    # Hard filter: weight in {beta, 1} based on MLP threshold
                     with torch.no_grad():
                         pred = mlp(features)
                     beta = config.get("select_beta", 0.01)
@@ -398,17 +417,11 @@ def train(config, args):
                     tar = tar.item()
 
                 elif select_mode == "adaptive_beta":
-                    # Up-weight variant: base weight 1.0 for all tokens,
-                    # MLP adds a bonus for important ones.
                     with torch.no_grad():
-                        pred = mlp(features)  # [B, T] in [0, 1]
-
+                        pred = mlp(features)
                     alpha = config.get("alpha", 1.0)
-                    # weights in [1.0, 1.0 + alpha]
                     weights = 1.0 + alpha * pred
-
                     mask_t = (labels != -100).float()
-                    # TAR here = fraction of tokens with high MLP weight
                     tar = ((pred > 0.5).float() * mask_t).sum() / mask_t.sum().clamp(min=1)
                     tar = tar.item()
 
@@ -499,7 +512,11 @@ def train(config, args):
                 running_count = 0
 
             if global_step % config["save_every"] == 0 and global_step < max_steps:
-                save_checkpoint(student, tokenizer, output_dir / f"step_{global_step}")
+                save_checkpoint(
+                    student, tokenizer,
+                    output_dir / f"step_{global_step}",
+                    hf_repo=hf_repo, hf_tag=f"step_{global_step}",
+                )
 
             if global_step >= max_steps:
                 break
@@ -510,7 +527,10 @@ def train(config, args):
         flush_feature_buffer(feature_buffer, feature_dir, feature_shard_idx)
 
     final_path = output_dir / "final"
-    save_checkpoint(student, tokenizer, final_path)
+    save_checkpoint(
+        student, tokenizer, final_path,
+        hf_repo=hf_repo, hf_tag="final",
+    )
     print(f"[A] Final checkpoint: {final_path}")
 
     if use_wandb:
