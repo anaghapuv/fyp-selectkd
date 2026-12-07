@@ -1,0 +1,13 @@
+{
+  "model": "checkpoints_v2/fixed_k1_cot/step_500",
+  "benchmark": "gsm8k",
+  "test_file": "data/gsm8k_test.jsonl",
+  "n_problems": 1319,
+  "n_correct": 575,
+  "n_no_answer": 0,
+  "accuracy": 0.4359363153904473,
+  "accuracy_pct": 43.59,
+  "delta_vs_untrained_gsm8k": 1.82,
+  "elapsed_sec": 410.0,
+  "timestamp": "2026-11-15T23:47:46"
+}

@@ -1,0 +1,35 @@
+seed: 42
+student_model: Qwen/Qwen2.5-0.5B-Instruct
+teacher_model: Qwen/Qwen2.5-1.5B-Instruct
+train_file: data/train_teacher_cot.jsonl
+cache_dir: data/teacher_cache_cot_v2
+
+max_seq_len: 512
+batch_size: 1
+grad_accum_steps: 16
+learning_rate: 5.0e-06
+weight_decay: 0.01
+max_steps: 300
+warmup_steps: 30
+lr_scheduler: cosine
+grad_clip: 1.0
+dtype: auto
+fp32_master_weights: true
+gradient_checkpointing: true
+num_workers: 2
+
+output_dir: checkpoints_v2/feature_log_v2
+save_every: 300
+log_every: 10
+wandb_project: fyp-selectkd-v2
+wandb_run_name: v2-feature-log
+
+kd_temperature: 1.0
+loss_type: jsd
+jsd_beta: 0.5
+kd_lambda: 0.5
+
+use_selective: false
+log_features: true
+feature_dir: data/features_v2_aligned
+feature_flush_every: 500

@@ -1,0 +1,13 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "benchmark": "math",
+  "test_file": "data/math_test.jsonl",
+  "n_problems": 500,
+  "n_correct": 208,
+  "n_no_answer": 0,
+  "accuracy": 0.416,
+  "accuracy_pct": 41.6,
+  "delta_vs_untrained_gsm8k": null,
+  "elapsed_sec": 326.9,
+  "timestamp": "2026-11-15T23:17:54"
+}

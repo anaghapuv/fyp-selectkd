@@ -1,0 +1,13 @@
+{
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "benchmark": "gsm8k",
+  "test_file": "data/gsm8k_test.jsonl",
+  "n_problems": 1319,
+  "n_correct": 683,
+  "n_no_answer": 0,
+  "accuracy": 0.5178165276724791,
+  "accuracy_pct": 51.78,
+  "delta_vs_untrained_gsm8k": 10.01,
+  "elapsed_sec": 784.0,
+  "timestamp": "2026-11-15T18:25:47"
+}

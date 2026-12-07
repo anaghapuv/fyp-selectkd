@@ -77,3 +77,4 @@ results_v2/**/predictions.jsonl
 *.iter1_backup
 *.zip
 *HANDOFF*.md
+*.docx

@@ -1,0 +1,13 @@
+{
+  "model": "checkpoints_v2/fixed_k1_cot/step_500",
+  "benchmark": "math",
+  "test_file": "data/math_test.jsonl",
+  "n_problems": 500,
+  "n_correct": 193,
+  "n_no_answer": 0,
+  "accuracy": 0.386,
+  "accuracy_pct": 38.6,
+  "delta_vs_untrained_gsm8k": null,
+  "elapsed_sec": 326.6,
+  "timestamp": "2026-11-16T00:27:56"
+}
