@@ -58,3 +58,22 @@ logs/
 
 # Claude Code
 .claude/
+
+# Virtual environment in current workspace
+venv_fyp/
+
+# v2 Checkpoints (exclude ~45 GB weights, but keep 25 KB mlp_v2.pt)
+checkpoints_v2/*
+!checkpoints_v2/selector_mlp/
+checkpoints_v2/selector_mlp/*
+!checkpoints_v2/selector_mlp/mlp_v2.pt
+
+# Raw v2 text generations (~22 MB) if excluding from repo
+results_v2/**/predictions.jsonl
+
+# Backups, handoff notes, and release archives
+*.bak
+*.backup
+*.iter1_backup
+*.zip
+*HANDOFF*.md
